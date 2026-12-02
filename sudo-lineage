@@ -1,0 +1,93 @@
+#!/bin/bash
+# sudo-lineage: a PAM session hook that records WHO invoked each sudo.
+# A sudo log tells you what ran as root. On a machine where agents, timers and people all share one account it does not
+# tell you which of them asked. This writes one JSON line per sudo with the chain of parent processes, the cgroup and a
+# few non-secret environment names, so a NOPASSWD allow-list can be written from evidence.
+#   Install as /usr/local/sbin/sudo-lineage (root, 0755) and add this as the LAST line of /etc/pam.d/sudo and /etc/pam.d/sudo-i:
+#     session optional pam_exec.so quiet seteuid type=open_session /usr/local/sbin/sudo-lineage
+# pam_exec runs this as root when sudo opens its PAM session; $PPID is the sudo process.
+# Remove: sed -i '\#/usr/local/sbin/sudo-lineage#d' /etc/pam.d/sudo /etc/pam.d/sudo-i
+# Design rules:
+#   * the outer call only spawns the worker under `timeout -s KILL 2` and ALWAYS exits 0 (sudo never waits > 2 s);
+#   * log path is fixed (no env override: this runs as root);
+#   * bash builtins only in the worker (no fork/exec except one $(...) subshell for a cwd), never prints;
+#   * reads only /proc/<pid>/{stat,comm,cgroup,loginuid,sessionid} of ancestors — never their cmdline/environ
+#     (those take the target's mm lock and can stall under memory pressure, and environ holds secrets);
+#   * reads sudo's OWN environ (the caller's env) but keeps only an allow-list of non-secret names;
+#   * logs the sudo'd argv with secret-shaped values replaced by <R>, each arg cut at 96 chars, max 12 args.
+[[ ${PAM_TYPE:-} == open_session ]] || exit 0
+exec </dev/null >/dev/null 2>&1
+if [[ ${1:-} != --worker ]]; then
+  /usr/bin/timeout -s KILL 2 /bin/bash "$0" --worker "$PPID"
+  exit 0
+fi
+set -f
+LOG=/var/log/sudo-lineage.jsonl
+sp=${2:-}
+[[ $sp =~ ^[0-9]+$ ]] || exit 0
+
+esc() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\t'/\\t}; s=${s//[[:cntrl:]]/?}; REPLY=$s; }
+
+secret_flag=0
+red() {  # redact one argv element -> REPLY
+  local a=$1 l=${1,,}
+  if (( secret_flag )); then secret_flag=0; REPLY='<R>'; return; fi
+  case $l in
+    --token|--password|--passwd|--pass|--secret|--api-key|--apikey|--auth-key|--authkey|--bearer|--cookie|--client-secret|-p) secret_flag=1 ;;
+  esac
+  case $l in
+    *token*=*|*secret*=*|*passw*=*|*api_key*=*|*apikey*=*|*api-key*=*|*bearer*|*authorization*|*cookie*=*|*credential*=*) a='<R>' ;;
+  esac
+  if [[ ${#a} -ge 32 && $a =~ ^[A-Za-z0-9+/_=-]+$ && $a =~ [0-9] && $a =~ [A-Za-z] ]]; then a='<R>'; fi
+  (( ${#a} > 96 )) && a="${a:0:96}..."
+  esc "$a"
+}
+
+j=''
+add() { esc "$2"; j+="\"$1\":\"$REPLY\","; }
+
+printf -v now '%(%Y-%m-%dT%H:%M:%S%z)T' -1
+add ts "$now"; add sudo_pid "$sp"; add ruser "${PAM_RUSER:-}"; add user "${PAM_USER:-}"; add tty "${PAM_TTY:-}"
+add service "${PAM_SERVICE:-}"
+read -r cg < "/proc/$sp/cgroup" 2>/dev/null; add cgroup "${cg#0::}"
+read -r v < "/proc/$sp/loginuid" 2>/dev/null; add auid "$v"
+read -r v < "/proc/$sp/sessionid" 2>/dev/null; add ses "$v"
+
+# sudo's argv (the requested command), redacted
+args=()
+mapfile -d '' -t args < "/proc/$sp/cmdline" 2>/dev/null
+a=''; n=0
+for x in "${args[@]}"; do (( n++ < 12 )) || break; red "$x"; a+="\"$REPLY\","; done
+j+="\"argv\":[${a%,}],"
+
+# caller environment: allow-listed NAMES only (values are ids/paths, not secrets)
+envs=()
+mapfile -d '' -t envs < "/proc/$sp/environ" 2>/dev/null
+e=''
+for x in "${envs[@]}"; do
+  case $x in
+    CLAUDECODE=*|CLAUDE_CODE_ENTRYPOINT=*|CLAUDE_CODE_SESSION_ID=*|CLAUDE_PID=*|CLAUDE_CODE_SESSION_ATTENDED=*|CLAUDE_CODE_CHILD_SESSION=*|\
+INVOCATION_ID=*|SYSTEMD_EXEC_PID=*|TMUX_PANE=*|SSH_CONNECTION=*)
+      esc "${x#*=}"; e+="\"${x%%=*}\":\"$REPLY\"," ;;
+  esac
+done
+j+="\"env\":{${e%,}},"
+
+# ancestry: pid/comm up to 14 levels; stop at pid 1 or a session root. Note the first agent runtime (the anchor).
+anc=''; p=$sp; anchor=''; acwd=''
+for (( i = 0; i < 14; i++ )); do
+  read -r st < "/proc/$p/stat" 2>/dev/null || break
+  rest=${st##*) }; set -- $rest; pp=$2
+  (( pp > 1 )) || { anc+="\"1\","; break; }
+  read -r c < "/proc/$pp/comm" 2>/dev/null || c='?'
+  esc "$c"; anc+="\"$pp:$REPLY\","
+  if [[ -z $anchor && ( $c == claude || $c == node || $c == bun ) ]]; then
+    anchor="$pp:$c"; acwd=$(cd "/proc/$pp/cwd" 2>/dev/null && pwd -P)
+  fi
+  [[ $c == systemd || $c == cron || $c == sshd || $c == tailscaled ]] && break
+  p=$pp
+done
+j+="\"anc\":[${anc%,}],"
+add anchor "$anchor"; add anchor_cwd "$acwd"
+printf '{%s}\n' "${j%,}" >> "$LOG" 2>/dev/null
+exit 0
